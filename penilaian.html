@@ -633,7 +633,7 @@
             return hasil;
         }
 
-        async function muatLegerLintasMapel() {
+async function muatLegerLintasMapel() {
             if (!isAdminUser()) {
                 alert('Akses ditolak: Hanya Admin yang dapat membuka leger lintas mapel.');
                 return;
@@ -651,7 +651,7 @@
             try {
                 const [resSiswa, resSesi, resPaket] = await Promise.all([
                     db.from('siswa').select('id, nisn, nama_lengkap, kelas').eq('kelas', kelasDipilih),
-                    db.from('sesi_ujian').select('id, nama_sesi, target_kelas, id_paket'),
+                    db.from('sesi_ujian').select('id, nama_sesi, target_kelas, kelas, id_paket'),
                     db.from('paket_soal').select('id, mata_pelajaran, nama_paket')
                 ]);
 
@@ -667,8 +667,9 @@
                 const mapPaket = new Map();
                 (resPaket.data || []).forEach(p => mapPaket.set(String(p.id), p));
 
+                // Cocokkan target_kelas atau kolom kelas pada sesi_ujian
                 const sesiRelevan = (resSesi.data || []).filter(s =>
-                    cocokTargetKelas(kelasDipilih, s.target_kelas)
+                    cocokTargetKelas(kelasDipilih, s.target_kelas || s.kelas)
                 );
 
                 if (sesiRelevan.length === 0) {
@@ -678,12 +679,12 @@
 
                 const idSesiList = sesiRelevan.map(s => s.id);
                 const idPaketList = [...new Set(sesiRelevan.map(s => s.id_paket).filter(Boolean))];
+                const idSiswaKelasList = siswaKelas.map(s => s.id);
 
-                // Ambil seluruh log_ujian, peserta_ujian, dan bank_soal tanpa terpotong limit 1000 baris
-                const [logList, pesertaList, semuaSoal] = await Promise.all([
-                    ambilSemuaBarisTabel('log_ujian', '*', 'id_sesi', idSesiList),
-                    ambilSemuaBarisTabel('peserta_ujian', '*', 'id_sesi', idSesiList),
-                    ambilSemuaBarisTabel('bank_soal', 'id, id_paket, tipe_soal, tipe, jenis_soal, kunci_jawaban, kunci, jawaban_benar, bobot_skor, bobot, poin', 'id_paket', idPaketList)
+                // 1. Ambil seluruh log_ujian dan bank_soal tanpa batas 1000 baris
+                const [logList, semuaSoal] = await Promise.all([
+                    ambilSemuaBarisTabel('log_ujian', 'id, id_sesi, id_siswa, nama_siswa, kelas, status, id_peserta', 'id_sesi', idSesiList),
+                    ambilSemuaBarisTabel('bank_soal', 'id, id_paket, tipe_soal, jenis_soal, kunci_jawaban, bobot_skor', 'id_paket', idPaketList)
                 ]);
 
                 const soalByPaket = new Map();
@@ -693,19 +694,31 @@
                     soalByPaket.get(key).push(soal);
                 });
 
-                // Ambil jawaban berdasarkan id_soal (identik dengan kalkulasiNilaiSesi yang terbukti akurat)
-                const semuaIdSoal = semuaSoal.map(s => s.id);
-                const semuaJawaban = await ambilSemuaJawabanBySoal(semuaIdSoal);
+                // 2. Tarik jawaban_siswa khusus untuk siswa di kelas ini (jauh lebih cepat & ringan!)
+                // Karena di tabel jawaban_siswa kolom id_peserta menyimpan UUID id_siswa
+                const kandidatSemuaIdSiswa = [...new Set([
+                    ...idSiswaKelasList,
+                    ...logList.map(l => l.id_peserta).filter(Boolean)
+                ].map(String))];
 
-                // Kelompokkan jawaban per id_peserta agar pencarian cepat
-                const jawabanByPeserta = new Map();
-                semuaJawaban.forEach(j => {
-                    const k = String(j.id_peserta);
-                    if (!jawabanByPeserta.has(k)) jawabanByPeserta.set(k, []);
-                    jawabanByPeserta.get(k).push(j);
+                const semuaJawabanKelas = await ambilSemuaBarisTabel(
+                    'jawaban_siswa',
+                    'id_peserta, id_soal, jawaban_dipilih, skor_esai, updated_at',
+                    'id_peserta',
+                    kandidatSemuaIdSiswa
+                );
+
+                // Urutkan berdasarkan updated_at agar jawaban terakhir selalu menang
+                semuaJawabanKelas.sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')));
+
+                // Map cepat: kunci `${id_peserta}__${id_soal}` -> objek jawaban terakhir
+                const mapJawabanTerakhir = new Map();
+                semuaJawabanKelas.forEach(j => {
+                    const key = `${String(j.id_peserta)}__${String(j.id_soal)}`;
+                    mapJawabanTerakhir.set(key, j);
                 });
 
-                // Bentuk daftar mata pelajaran unik
+                // 3. Kelompokkan sesi berdasarkan Mata Pelajaran
                 const mapelMap = new Map();
                 sesiRelevan.forEach(sesi => {
                     const paket = mapPaket.get(String(sesi.id_paket));
@@ -727,8 +740,11 @@
                 const daftarMapel = Array.from(mapelMap.values()).sort((a, b) => a.nama.localeCompare(b.nama));
                 const statusValidNilai = ['selesai', 'diblokir', 'terkunci', 'terkirim', 'waktu_habis', 'dipaksa_selesai'];
 
+                // 4. Hitung nilai setiap siswa untuk setiap mata pelajaran
                 const hasilSiswa = siswaKelas.map(ms => {
                     const idSiswaStr = String(ms.id);
+                    const namaNorm = String(ms.nama_lengkap || '').trim().toUpperCase();
+
                     const nilaiPerMapel = {};
                     let jumlahNilai = 0;
                     let mapelTerisi = 0;
@@ -741,49 +757,43 @@
                             const soalPaket = soalByPaket.get(idPaketStr) || [];
 
                             const logMatch = logList.find(l =>
-                                String(l.id_sesi) === idSesiStr && String(l.id_siswa) === idSiswaStr
-                            );
-                            const pesertaMatch = pesertaList.find(p =>
-                                String(p.id_sesi) === idSesiStr && String(p.id_siswa) === idSiswaStr
+                                String(l.id_sesi) === idSesiStr &&
+                                (String(l.id_siswa) === idSiswaStr ||
+                                 (namaNorm && String(l.nama_siswa || '').trim().toUpperCase() === namaNorm))
                             );
 
                             const stLog = String(logMatch?.status || '').toLowerCase();
-                            const stPeserta = String(pesertaMatch?.status_pengerjaan || '').toLowerCase();
-                            const sudahSelesai = statusValidNilai.includes(stLog) || statusValidNilai.includes(stPeserta);
+                            const sudahSelesai = statusValidNilai.includes(stLog);
 
-                            if (!sudahSelesai) return;
-
+                            // Tetap cek jika ada jawaban tersimpan walau status log belum berubah
                             const kandidatIds = [...new Set([
-                                logMatch?.id_peserta,
-                                pesertaMatch?.id,
-                                idSiswaStr
+                                idSiswaStr,
+                                logMatch?.id_siswa,
+                                logMatch?.id_peserta
                             ].filter(Boolean).map(String))];
-
-                            let jwbSiswa = [];
-                            kandidatIds.forEach(kid => {
-                                const arr = jawabanByPeserta.get(kid);
-                                if (arr) jwbSiswa = jwbSiswa.concat(arr);
-                            });
 
                             let skorPG = 0;
                             let skorEsai = 0;
+                            let adaJawaban = false;
 
                             soalPaket.forEach(soal => {
-                                const daftarJwb = jwbSiswa.filter(j => String(j.id_soal) === String(soal.id));
-                                if (daftarJwb.length === 0) return;
-                                const jwb = daftarJwb[daftarJwb.length - 1];
+                                let jwb = null;
+                                for (const kid of kandidatIds) {
+                                    const found = mapJawabanTerakhir.get(`${kid}__${String(soal.id)}`);
+                                    if (found) jwb = found;
+                                }
+                                if (!jwb) return;
+                                adaJawaban = true;
 
-                                const jenis = (soal.tipe_soal || soal.tipe || soal.jenis_soal || '').toLowerCase();
+                                const jenis = (soal.tipe_soal || soal.jenis_soal || '').toLowerCase();
                                 const isEsai = jenis.includes('esai') || jenis.includes('essay') || jenis.includes('uraian') || jenis === '2';
 
                                 if (isEsai) {
                                     skorEsai += Number(jwb.skor_esai || 0);
                                 } else {
-                                    const kunciRaw = soal.kunci_jawaban ?? soal.kunci ?? soal.jawaban_benar ?? '';
-                                    const jawabRaw = jwb.jawaban_dipilih ?? jwb.pilihan ?? jwb.jawaban ?? jwb.opsi_pilih ?? '';
-                                    const kunciDB = String(kunciRaw).trim().toUpperCase();
-                                    const jawabSiswa = String(jawabRaw).trim().toUpperCase();
-                                    const bobot = Number(soal.bobot_skor ?? soal.bobot ?? soal.poin ?? 1);
+                                    const kunciDB = String(soal.kunci_jawaban ?? '').trim().toUpperCase();
+                                    const jawabSiswa = String(jwb.jawaban_dipilih ?? '').trim().toUpperCase();
+                                    const bobot = Number(soal.bobot_skor ?? 1);
 
                                     if (kunciDB !== '' && kunciDB === jawabSiswa) {
                                         skorPG += bobot;
@@ -791,9 +801,11 @@
                                 }
                             });
 
-                            const totalBulat = Math.round(skorPG + skorEsai);
-                            if (nilaiTerbaikMapel === null || totalBulat > nilaiTerbaikMapel) {
-                                nilaiTerbaikMapel = totalBulat;
+                            if (sudahSelesai || adaJawaban) {
+                                const totalBulat = Math.round(skorPG + skorEsai);
+                                if (nilaiTerbaikMapel === null || totalBulat > nilaiTerbaikMapel) {
+                                    nilaiTerbaikMapel = totalBulat;
+                                }
                             }
                         });
 
