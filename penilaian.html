@@ -587,8 +587,8 @@
             return k === t || k.startsWith(t + " ") || k.startsWith(t + "-");
         }
 
-        // =========================================================================
-        // FUNGSI LEGER LINTAS MAPEL PER KELAS (KHUSUS ADMIN)
+// =========================================================================
+        // FUNGSI LEGER LINTAS MAPEL PER KELAS (KHUSUS ADMIN - SINKRON DENGAN PER SESI)
         // =========================================================================
         async function muatDaftarKelasLeger() {
             if (!isAdminUser()) return;
@@ -610,45 +610,25 @@
             }
         }
 
-        async function ambilSemuaSoalByPaketIds(arrayIdPaket) {
+        async function ambilSemuaBarisTabel(namaTabel, kolomSelect, kolomFilter = null, nilaiFilter = null) {
             let hasil = [];
-            if (!arrayIdPaket || arrayIdPaket.length === 0) return hasil;
             const batchSize = 1000;
             let from = 0;
             while (true) {
-                const { data, error } = await db.from('bank_soal')
-                    .select('id, id_paket, tipe_soal, tipe, jenis_soal, kunci_jawaban, kunci, jawaban_benar, bobot_skor, bobot, poin')
-                    .in('id_paket', arrayIdPaket)
-                    .range(from, from + batchSize - 1);
-                if (error) { console.error(error); break; }
+                let q = db.from(namaTabel).select(kolomSelect);
+                if (kolomFilter && Array.isArray(nilaiFilter)) {
+                    if (nilaiFilter.length === 0) return [];
+                    q = q.in(kolomFilter, nilaiFilter);
+                }
+                const { data, error } = await q.range(from, from + batchSize - 1);
+                if (error) {
+                    console.error(`Gagal memuat ${namaTabel}:`, error);
+                    break;
+                }
                 if (!data || data.length === 0) break;
                 hasil = hasil.concat(data);
                 if (data.length < batchSize) break;
                 from += batchSize;
-            }
-            return hasil;
-        }
-
-        async function ambilJawabanByPesertaIds(arrayIdPeserta) {
-            let hasil = [];
-            if (!arrayIdPeserta || arrayIdPeserta.length === 0) return hasil;
-            const chunkSize = 150;
-            for (let i = 0; i < arrayIdPeserta.length; i += chunkSize) {
-                const chunk = arrayIdPeserta.slice(i, i + chunkSize);
-                let from = 0;
-                const pageSize = 1000;
-                while (true) {
-                    const { data, error } = await db.from('jawaban_siswa')
-                        .select('id_peserta, id_soal, jawaban_dipilih, pilihan, jawaban, opsi_pilih, skor_esai, updated_at')
-                        .in('id_peserta', chunk)
-                        .order('updated_at', { ascending: true })
-                        .range(from, from + pageSize - 1);
-                    if (error) { console.error(error); break; }
-                    if (!data || data.length === 0) break;
-                    hasil = hasil.concat(data);
-                    if (data.length < pageSize) break;
-                    from += pageSize;
-                }
             }
             return hasil;
         }
@@ -661,12 +641,12 @@
 
             const kelasDipilih = document.getElementById('pilih-kelas-leger').value;
             if (!kelasDipilih) {
-                alert('Pilih kelas terlebih dahulu (misalnya Kelas X A).');
+                alert('Pilih kelas terlebih dahulu (misalnya Kelas XII A).');
                 return;
             }
 
             const tbody = document.getElementById('tbody-leger-kelas');
-            tbody.innerHTML = `<tr><td colspan="6" class="py-12 text-center text-indigo-600 font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Mengumpulkan seluruh mata pelajaran dan menghitung nilai Kelas ${escapeHtml(kelasDipilih)}...</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="6" class="py-12 text-center text-indigo-600 font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Menghitung seluruh mata pelajaran Kelas ${escapeHtml(kelasDipilih)}...</td></tr>`;
 
             try {
                 const [resSiswa, resSesi, resPaket] = await Promise.all([
@@ -687,29 +667,25 @@
                 const mapPaket = new Map();
                 (resPaket.data || []).forEach(p => mapPaket.set(String(p.id), p));
 
-                // Saring sesi yang menyasar kelas terpilih (spesifik X A atau tingkat X)
                 const sesiRelevan = (resSesi.data || []).filter(s =>
                     cocokTargetKelas(kelasDipilih, s.target_kelas)
                 );
 
                 if (sesiRelevan.length === 0) {
-                    tbody.innerHTML = `<tr><td colspan="6" class="py-10 text-center text-amber-600 font-semibold">Belum ada sesi ujian yang dijadwalkan untuk Kelas ${escapeHtml(kelasDipilih)}.</td></tr>`;
+                    tbody.innerHTML = `<tr><td colspan="6" class="py-10 text-center text-amber-600 font-semibold">Belum ada sesi ujian untuk Kelas ${escapeHtml(kelasDipilih)}.</td></tr>`;
                     return;
                 }
 
                 const idSesiList = sesiRelevan.map(s => s.id);
                 const idPaketList = [...new Set(sesiRelevan.map(s => s.id_paket).filter(Boolean))];
 
-                const [resLog, resPeserta, semuaSoal] = await Promise.all([
-                    db.from('log_ujian').select('*').in('id_sesi', idSesiList),
-                    db.from('peserta_ujian').select('*').in('id_sesi', idSesiList),
-                    ambilSemuaSoalByPaketIds(idPaketList)
+                // Ambil seluruh log_ujian, peserta_ujian, dan bank_soal tanpa terpotong limit 1000 baris
+                const [logList, pesertaList, semuaSoal] = await Promise.all([
+                    ambilSemuaBarisTabel('log_ujian', '*', 'id_sesi', idSesiList),
+                    ambilSemuaBarisTabel('peserta_ujian', '*', 'id_sesi', idSesiList),
+                    ambilSemuaBarisTabel('bank_soal', 'id, id_paket, tipe_soal, tipe, jenis_soal, kunci_jawaban, kunci, jawaban_benar, bobot_skor, bobot, poin', 'id_paket', idPaketList)
                 ]);
 
-                const logList = resLog.data || [];
-                const pesertaList = resPeserta.data || [];
-
-                // Kelompokkan soal per id_paket
                 const soalByPaket = new Map();
                 semuaSoal.forEach(soal => {
                     const key = String(soal.id_paket);
@@ -717,26 +693,11 @@
                     soalByPaket.get(key).push(soal);
                 });
 
-                // Kumpulkan seluruh kandidat ID peserta milik siswa kelas ini
-                const siswaIdSet = new Set(siswaKelas.map(s => String(s.id)));
-                const kandidatSemuaPeserta = new Set();
+                // Ambil jawaban berdasarkan id_soal (identik dengan kalkulasiNilaiSesi yang terbukti akurat)
+                const semuaIdSoal = semuaSoal.map(s => s.id);
+                const semuaJawaban = await ambilSemuaJawabanBySoal(semuaIdSoal);
 
-                pesertaList.forEach(p => {
-                    if (siswaIdSet.has(String(p.id_siswa))) {
-                        kandidatSemuaPeserta.add(String(p.id));
-                        kandidatSemuaPeserta.add(String(p.id_siswa));
-                    }
-                });
-                logList.forEach(l => {
-                    if (siswaIdSet.has(String(l.id_siswa))) {
-                        if (l.id_peserta) kandidatSemuaPeserta.add(String(l.id_peserta));
-                        if (l.id_siswa) kandidatSemuaPeserta.add(String(l.id_siswa));
-                    }
-                });
-
-                const semuaJawaban = await ambilJawabanByPesertaIds([...kandidatSemuaPeserta]);
-
-                // Kelompokkan jawaban berdasarkan id_peserta
+                // Kelompokkan jawaban per id_peserta agar pencarian cepat
                 const jawabanByPeserta = new Map();
                 semuaJawaban.forEach(j => {
                     const k = String(j.id_peserta);
@@ -744,7 +705,7 @@
                     jawabanByPeserta.get(k).push(j);
                 });
 
-                // Bentuk daftar mata pelajaran unik dari sesi relevan
+                // Bentuk daftar mata pelajaran unik
                 const mapelMap = new Map();
                 sesiRelevan.forEach(sesi => {
                     const paket = mapPaket.get(String(sesi.id_paket));
@@ -766,7 +727,6 @@
                 const daftarMapel = Array.from(mapelMap.values()).sort((a, b) => a.nama.localeCompare(b.nama));
                 const statusValidNilai = ['selesai', 'diblokir', 'terkunci', 'terkirim', 'waktu_habis', 'dipaksa_selesai'];
 
-                // Hitung nilai per siswa per mata pelajaran
                 const hasilSiswa = siswaKelas.map(ms => {
                     const idSiswaStr = String(ms.id);
                     const nilaiPerMapel = {};
@@ -793,11 +753,11 @@
 
                             if (!sudahSelesai) return;
 
-                            const kandidatIds = [
+                            const kandidatIds = [...new Set([
                                 logMatch?.id_peserta,
                                 pesertaMatch?.id,
                                 idSiswaStr
-                            ].filter(Boolean).map(String);
+                            ].filter(Boolean).map(String))];
 
                             let jwbSiswa = [];
                             kandidatIds.forEach(kid => {
@@ -861,7 +821,6 @@
                     };
                 });
 
-                // Hitung peringkat berdasarkan jumlah nilai tertinggi
                 const sortedRank = [...hasilSiswa].sort((a, b) => b.jumlahNilai - a.jumlahNilai || a.nama_siswa.localeCompare(b.nama_siswa));
                 sortedRank.forEach((item, idx) => {
                     item.ranking = idx + 1;
